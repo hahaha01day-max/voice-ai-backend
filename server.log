@@ -1,0 +1,38 @@
+INFO:     Will watch for changes in these directories: ['/Users/manhle2001/Desktop/tachrieng/sshop-app/splatform-ai-gateway']
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+INFO:     Started reloader process [239] using StatReload
+INFO:     Started server process [242]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+WARNING:  StatReload detected changes in 'test_all.py'. Reloading...
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [242]
+INFO:     Started server process [426]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     127.0.0.1:57748 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57750 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57752 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57763 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57768 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57775 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57777 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
+INFO:     127.0.0.1:57779 - "WebSocket /api/ai/stream" [accepted]
+INFO:     connection open
+INFO:     connection closed
