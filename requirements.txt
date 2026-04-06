@@ -3,3 +3,7 @@ uvicorn
 websockets
 pydantic
 httpx
+faster-whisper
+faster-whisper
+groq
+python-dotenv

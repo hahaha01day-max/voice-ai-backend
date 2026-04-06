@@ -3,8 +3,50 @@ import json
 import asyncio
 import difflib
 import httpx
+import base64
+import io
+import wave
+import os
+import tempfile
+from faster_whisper import WhisperModel
+from groq import Groq
+
+# API key Groq (lưu ở .env hoặc hardcode local)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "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")
+groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+print(f"[Groq] {'Client sẵn sàng ✅' if groq_client else '❌ Không có API key'}")
 
 app = FastAPI()
+
+# ─────────────────────────────────────────────
+# Khởi tạo Whisper Model
+# - tiny  : ~75MB   — nhanh nhưng sai nhiều với tiếng Việt
+# - small : ~244MB  — cân bằng tốt giữa tốc độ & độ chính xác (KHUYÊN DÙNG)
+# - medium: ~769MB  — chính xác nhất nhưng chậm hơn
+# Lần đầu chạy sẽ tự download về ~/.cache/huggingface
+# ─────────────────────────────────────────────
+print("[Whisper] Kiểm tra model medium...")
+from huggingface_hub import snapshot_download
+from tqdm import tqdm
+import os
+
+model_name = "Systran/faster-whisper-medium"
+cache_dir   = os.path.expanduser("~/.cache/huggingface/hub")
+
+print("[Whisper] Đang kiểm tra & tải model medium (~769MB lần đầu)...")
+snapshot_download(
+    repo_id=model_name,
+    cache_dir=cache_dir,
+    local_files_only=False,
+    # tqdm tự hiện progress bar — các file đã tải sẽ hiện 100% ngay
+)
+print("[Whisper] Download hoàn tất!")
+
+whisper_model = WhisperModel("medium", device="cpu", compute_type="int8")
+print("[Whisper] Model medium sẵn sàng! ✅")
+
+
+
 
 SPLATFORM_API = "https://proapi.sspa.com.vn"
 
@@ -84,8 +126,102 @@ async def fetch_products_from_api(shop_id: str, chain_id: str, token: str) -> li
 
 
 # ─────────────────────────────────────────────
-# Fallback hardcode nếu API không khả dụng
+# Chuẩn hoá giọng vùng miền (Miền Bắc)
+# tr → ch, s ↔ x, r → d/gi, l → n (một số từ)
 # ─────────────────────────────────────────────
+def normalize_dialect(text: str) -> str:
+    import re
+    t = text.lower().strip()
+
+    # Bảng thay thế âm đầu phổ biến giọng Bắc
+    # (chỉ thay ở đầu âm tiết để tránh match giữa chữ)
+    replacements = [
+        # tr → ch: "trà" → "chà", "trứng" → "chứng"
+        (r'\btr', 'ch'),
+        # x → s: "xữa" → "sữa", "xe" → "se" (cẩn thận)
+        (r'\bx([uưôơaăeêiyo])', r's\1'),
+        # s → x khi cần (Whisper đôi khi ngược)
+        # r → d/gi: "rau" → "dau"
+        (r'\br([aăâeêiôơuưy])', r'd\1'),
+        # gi → d: "giá" → "dá" và ngược lại ít dùng nên bỏ qua
+        # d → gi khi Whisper đọc sai
+        # ch → tr (ngược lại nếu người nam nói)
+    ]
+
+    # Áp dụng từng rule
+    for pattern, replacement in replacements:
+        t = re.sub(pattern, replacement, t)
+
+    print(f"[Dialect] Sau normalize: '{t}'")
+    return t
+
+
+# ─────────────────────────────────────────────
+# LLM Correction Layer (Groq)
+# Kiểm tra và sửa transcript trước khi vào NLU
+# ─────────────────────────────────────────────
+async def llm_correct_transcript(raw_text: str, product_names: list) -> str:
+    if not groq_client or not raw_text:
+        return raw_text
+    try:
+        product_list_str = ", ".join(product_names[:40])
+        prompt = f"""Bạn là AI phiên dịch đơn đặt hàng tại quán ăn/cà phê.
+
+Danh sách sản phẩm có sẵn: [{product_list_str}]
+
+Khách nói (AI nghe, có thể sai tên/phát âm): "{raw_text}"
+
+BẢNG PHIÊN ÂM THƯỜNG BỊ SAI:
+- "sa / xa / xi / sai / xai" + "mờ/em/lờ/en/ét" → "size m/l/s"
+- "sa mờ" / "xi mờ" / "sai mờ" → "size m"
+- "sa lờ" / "xi lờ" / "sai lờ" → "size l"  
+- "sa ét" / "xi ét" → "size s"
+- "it đá" / "ít đờ" → "ít đá"
+
+LUẬT BẮT BUỘC:
+1. GIỮ NGUYÊN TẤT CẢ SẢN PHẨM - KHÔNG được xóa bất kỳ item nào dù nghe lạ
+2. GIỮ NGUYÊN số lượng (1, 2, một, hai...) và size (m, l, s)
+3. Chỉ sửa FROM → tên sản phẩm khớp danh sách, KHÔNG thêm/bớt item
+4. Trả về 1 câu duy nhất, không giải thích
+
+Ví dụ đúng:
+- "cho 1 trà sữa sa mờ và 1 trà sữa sa lờ" → "cho 1 trà sữa size m và 1 trà sữa size l"
+- "2 sinh tố lúa mạc ít đá" → "2 sinh tố lúa mạch ít đá"
+- "một ca phê den và hai trà sữa sa mờ" → "một cà phê đen và hai trà sữa size m" """
+
+        loop = asyncio.get_event_loop()
+        resp = await loop.run_in_executor(
+            None,
+            lambda: groq_client.chat.completions.create(
+                model="llama-3.1-8b-instant",
+                messages=[
+                    {"role": "system", "content": "Bạn là AI sửa đơn hàng. Chỉ trả về câu đã sửa, không giải thích, không xóa sản phẩm nào."},
+                    {"role": "user", "content": prompt}
+                ],
+                max_tokens=200,
+                temperature=0.0,
+            )
+        )
+        corrected = resp.choices[0].message.content.strip()
+        corrected = corrected.strip('"').strip("'")
+        print(f"[Groq] 🤖 '{raw_text}' → '{corrected}'")
+
+        # ── Validation: loại bỏ kết quả Groq "lạc đề" ──────────────────
+        corrected_lower = corrected.lower()
+        # Nếu Groq trả lời như AI assistant thay vì sửa text → dùng nguyên bản
+        BAD_PATTERNS = ["xin lỗi", "không hiểu", "bạn có thể", "tôi không", "vui lòng", "hãy đăng ký"]
+        is_off_script = any(p in corrected_lower for p in BAD_PATTERNS)
+        is_too_long   = len(corrected) > len(raw_text) * 2.5
+        if is_off_script or is_too_long:
+            print(f"[Groq] ⚠️  Kết quả lạc đề (off_script={is_off_script}, too_long={is_too_long}) → giữ nguyên")
+            return raw_text
+        # ────────────────────────────────────────────────────────────────
+        return corrected
+    except Exception as e:
+        print(f"[Groq] ❌ Lỗi, giữ nguyên: {e}")
+        return raw_text
+
+
 FALLBACK_PRODUCTS_DB = [
     {"productId": "PRD_001", "productName": "Trà sữa trân châu", "price": 35000},
     {"productId": "PRD_002", "productName": "Sinh tố lúa mạch",  "price": 40000},
@@ -206,24 +342,39 @@ def nlu_engine_extract_json(transcript: str, products_db: list):
         best_product = None
         best_score = 0
         
+        # Loại số khỏi t_words để tránh số lượng ("1","2"...) khớp nhầm tên sp có số
+        t_words_content = {w for w in t_words if not w.isdigit()}
+        if not t_words_content:
+            continue
+
         for p in products_db:
             name = p.get("productName", "").lower()
             if not name: continue
             
-            n_words = set(name.split())
-            overlap = len(t_words.intersection(n_words))
+            # Loại số khỏi tên sản phẩm ("kẹo dẻo 1" → {"kẹo", "dẻo"})
+            n_words = {w for w in set(name.split()) if not w.isdigit()}
+            if not n_words: continue
+
+            overlap = len(t_words_content.intersection(n_words))
             
             if overlap > 0:
                 if overlap > best_score:
                     best_score = overlap
                     best_product = p
                 elif overlap == best_score:
-                    # Tie-breaker: shorter name is likely a more exact match
                     if best_product and len(name) < len(best_product.get("productName", "")):
                         best_product = p
 
-        # Ngưỡng (Threshold): Cần trùng ít nhất 1 từ
+        # Ngưỡng động theo độ dài tên sản phẩm:
+        # - Tên ngắn (≤ 2 từ)  → cần ≥ 1 từ trùng
+        # - Tên trung bình (3-4 từ) → cần ≥ 2 từ trùng
+        # - Tên dài (≥ 5 từ)   → cần ≥ 3 từ trùng
         if best_product and best_score >= 1:
+            pname_words = {w for w in best_product.get("productName", "").lower().split() if not w.isdigit()}
+            name_len = len(pname_words)
+            required = 1 if name_len <= 2 else (2 if name_len <= 4 else 3)
+            if best_score < required:
+                continue  # Không đủ từ trùng → bỏ qua
             qty = extract_quantity(part_text)
             
             # --- Variant detection ---
@@ -275,7 +426,8 @@ async def websocket_endpoint(websocket: WebSocket):
     print("[WS] New connection established.")
 
     audio_chunk_count = 0
-    products_db       = []  # Sẽ được nạp sau khi nhận auth
+    audio_buffer     = []  # Lưu raw audio base64 chunks
+    products_db      = []  # Sẽ được nạp sau khi nhận auth
 
     try:
         while True:
@@ -307,11 +459,17 @@ async def websocket_endpoint(websocket: WebSocket):
             # ── Bước 2: Nhận audio chunks ─────────────────────────────────
             elif mtype == "audio":
                 audio_chunk_count += 1
+                raw_data = message.get("data", "")
+                if raw_data:
+                    audio_buffer.append(raw_data)  # Gom chunk base64 lại
 
             # ── Bước 3: Nhận text trực tiếp ──────────────────────────────
             elif mtype == "text":
                 transcript = message.get("text", "")
                 print(f"[WS] Nhận text trực tiếp: {transcript}")
+                transcript = normalize_dialect(transcript)
+                product_names = [p.get("productName", "") for p in products_db]
+                transcript = await llm_correct_transcript(transcript, product_names)
                 await websocket.send_json({"type": "transcript", "text": transcript})
                 
                 if not products_db:
@@ -325,29 +483,115 @@ async def websocket_endpoint(websocket: WebSocket):
             elif mtype == "eof":
                 print(f"[WS] EOF — {audio_chunk_count} chunks nhận được")
 
-                # Nếu chưa load products (App không gửi auth), dùng fallback
+                # Nếu chưa load products, dùng fallback
                 if not products_db:
                     products_db = FALLBACK_PRODUCTS_DB
 
-                # Mock dynamic transcript dựa theo độ dài ghi âm
-                if audio_chunk_count < 10:
-                    fake_transcript = "Cho mình 1 bánh mì chả lụa"
-                elif audio_chunk_count < 30:
-                    fake_transcript = "Cho mình 1 ly trà sữa và 1 ly matcha"
-                else:
-                    fake_transcript = "Cho mình 2 ly sinh tố lúa mạch size L ít đá"
+                # Ghép các raw PCM chunk thành file WAV và dùng Whisper thật
+                transcript = ""
+                if audio_buffer:
+                    try:
+                        # Giải mã base64 → raw PCM bytes
+                        raw_pcm = b"".join(base64.b64decode(chunk) for chunk in audio_buffer)
+                        duration_s = len(raw_pcm) / (16000 * 2)  # 16kHz, 16-bit
+                        print(f"[Whisper] Tổng PCM: {len(raw_pcm)} bytes ({duration_s:.1f}s) — đang transcribe...")
 
-                await websocket.send_json({"type": "transcript", "text": fake_transcript})
+                        # Bỏ qua nếu audio quá ngắn (< 1s) → Whisper hay hallucination
+                        if len(raw_pcm) < 32000:  # 1 giây = 16000*2 bytes
+                            print(f"[Whisper] ⚠️  Audio quá ngắn ({duration_s:.1f}s) → bỏ qua")
+                            transcript = ""
+                            audio_chunk_count = 0
+                            audio_buffer = []
+                            continue
 
-                await asyncio.sleep(0.8)  # Giả lập inference delay
+                        # Ghi vào file WAV tạm (16kHz, 1 channel, 16-bit)
+                        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+                            wav_path = tmp_wav.name
+                            with wave.open(tmp_wav, 'wb') as wf:
+                                wf.setnchannels(1)
+                                wf.setsampwidth(2)  # 16-bit = 2 bytes
+                                wf.setframerate(16000)
+                                wf.writeframes(raw_pcm)
 
-                nlp_result = nlu_engine_extract_json(fake_transcript, products_db)
+                        # Chạy Whisper STT (sync vì model không async)
+                        loop = asyncio.get_event_loop()
+
+                        duration_s = len(raw_pcm) / (16000 * 2)  # 16kHz, 16-bit=2bytes
+                        print(f"[Whisper] 🎙️  Audio dài: {duration_s:.2f}s | {audio_chunk_count} chunks | {len(raw_pcm):,} bytes")
+                        print(f"[Whisper] 🤖 Đang chạy AI phân tích...")
+
+                        segments_gen, info = await loop.run_in_executor(
+                            None,
+                            lambda: whisper_model.transcribe(wav_path, language="vi", beam_size=5)
+                        )
+
+                        # Collect & log từng segment với timestamp
+                        all_segments = []
+                        print(f"[Whisper] 📊 Ngôn ngữ phát hiện: {info.language} (confidence: {info.language_probability:.0%})")
+                        print(f"[Whisper] 📝 Phân tích từng đoạn:")
+                        for seg in segments_gen:
+                            all_segments.append(seg)
+                            print(f"          [{seg.start:.1f}s → {seg.end:.1f}s] '{seg.text.strip()}'")
+
+                        transcript = " ".join(seg.text.strip() for seg in all_segments).strip()
+                        os.unlink(wav_path)
+
+                        print(f"[Whisper] ✅ Transcript gốc: '{transcript}'")
+
+                        # ── Lọc Whisper hallucination ────────────────────────
+                        HALLUCINATION_BLACKLIST = [
+                            "hãy đăng ký", "đăng ký kênh", "ủng hộ kênh",
+                            "cảm ơn bạn", "like và subscribe", "chúc các bạn",
+                            "xin chào các bạn", "hẹn gặp lại",
+                        ]
+                        is_hallucination = any(h in transcript.lower() for h in HALLUCINATION_BLACKLIST)
+                        if is_hallucination:
+                            print(f"[Whisper] 🚫 Hallucination phát hiện → bỏ qua")
+                            transcript = ""
+                        else:
+                            product_names = [p.get("productName", "") for p in products_db]
+                            transcript = await llm_correct_transcript(transcript, product_names)
+                            print(f"[Groq] ✅ Final transcript: '{transcript}'")
+                        # ────────────────────────────────────────────────────
+                    except Exception as e:
+                        print(f"[Whisper] Lỗi STT: {e}")
+                        transcript = ""
+
+                # Fallback nếu Whisper trả về rỗng
+                if not transcript:
+                    transcript = "không nhận diện được giọng nói"
+
+                # ── Kiểm tra Stop Word ──────────────────────────────────────
+                STOP_WORDS = {"hết", "xong", "dừng", "thôi", "tắt", "kết thúc", "stop", "done"}
+                transcript_clean = transcript.lower().strip().rstrip(".,!?")
+
+                # Nếu transcript chỉ là stop word → tắt mic, không xử lý đơn
+                if transcript_clean in STOP_WORDS:
+                    print(f"[WS] 🛑 Stop word phát hiện: '{transcript_clean}' → gửi stop_voice")
+                    await websocket.send_json({"type": "stop_voice", "trigger": transcript_clean})
+                    audio_chunk_count = 0
+                    audio_buffer = []
+                    continue
+
+                # Nếu câu kết thúc bằng stop word thì strip nó đi rồi tiếp tục xử lý đơn
+                # Ví dụ: "cho 1 trà sữa size m hết" → "cho 1 trà sữa size m"
+                for sw in STOP_WORDS:
+                    if transcript_clean.endswith(sw):
+                        transcript = transcript[:transcript_clean.rfind(sw)].strip()
+                        print(f"[WS] ✂️  Cắt stop word '{sw}' → còn: '{transcript}'")
+                        break
+                # ────────────────────────────────────────────────────────────
+
+                await websocket.send_json({"type": "transcript", "text": transcript})
+
+                nlp_result = nlu_engine_extract_json(transcript, products_db)
                 print(f"[WS] NLP result: {json.dumps(nlp_result, ensure_ascii=False)}")
-
                 await websocket.send_json({"type": "nlp_result", "data": nlp_result})
 
-                # Reset counter cho lần nói tiếp theo
+                # Reset cho lần nói tiếp theo
                 audio_chunk_count = 0
+                audio_buffer = []
+
 
     except WebSocketDisconnect:
         print("[WS] Kết nối đã đóng.")
