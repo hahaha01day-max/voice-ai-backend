@@ -28,22 +28,17 @@ app = FastAPI()
 print("[Whisper] Kiểm tra model medium...")
 from huggingface_hub import snapshot_download
 from tqdm import tqdm
-import os
 
-model_name = "Systran/faster-whisper-medium"
-cache_dir   = os.path.expanduser("~/.cache/huggingface/hub")
-
-print("[Whisper] Đang kiểm tra & tải model medium (~769MB lần đầu)...")
-snapshot_download(
-    repo_id=model_name,
-    cache_dir=cache_dir,
-    local_files_only=False,
-    # tqdm tự hiện progress bar — các file đã tải sẽ hiện 100% ngay
-)
+tqdm_kwargs = dict(unit="B", unit_scale=True, unit_divisor=1024, miniters=1, desc="Download")
+with tqdm(**tqdm_kwargs) as _:
+    snapshot_download(
+        repo_id="Systran/faster-whisper-small",
+        local_files_only=False,
+    )
 print("[Whisper] Download hoàn tất!")
 
-whisper_model = WhisperModel("medium", device="cpu", compute_type="int8")
-print("[Whisper] Model medium sẵn sàng! ✅")
+whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
+print("[Whisper] Model small sẵn sàng! ✅ (~244MB, phù hợp Render free)")
 
 
 
