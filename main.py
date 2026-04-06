@@ -11,7 +11,14 @@ import tempfile
 from faster_whisper import WhisperModel
 from groq import Groq
 
-# API key Groq — đọc từ biến môi trường (set trên Render/server)
+# Load .env local (nếu có) — trên Render dùng env var trực tiếp
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+# API key Groq — đọc từ biến môi trường hoặc .env
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 print(f"[Groq] {'Client sẵn sàng ✅' if groq_client else '❌ Không có API key'}")
@@ -25,20 +32,20 @@ app = FastAPI()
 # - medium: ~769MB  — chính xác nhất nhưng chậm hơn
 # Lần đầu chạy sẽ tự download về ~/.cache/huggingface
 # ─────────────────────────────────────────────
-print("[Whisper] Kiểm tra model medium...")
+print("[Whisper] Kiểm tra model medium (~769MB)...")
 from huggingface_hub import snapshot_download
 from tqdm import tqdm
 
 tqdm_kwargs = dict(unit="B", unit_scale=True, unit_divisor=1024, miniters=1, desc="Download")
 with tqdm(**tqdm_kwargs) as _:
     snapshot_download(
-        repo_id="Systran/faster-whisper-small",
+        repo_id="Systran/faster-whisper-medium",
         local_files_only=False,
     )
 print("[Whisper] Download hoàn tất!")
 
-whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
-print("[Whisper] Model small sẵn sàng! ✅ (~244MB, phù hợp Render free)")
+whisper_model = WhisperModel("medium", device="cpu", compute_type="int8")
+print("[Whisper] Model medium sẵn sàng! ✅")
 
 
 
