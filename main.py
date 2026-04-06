@@ -11,8 +11,8 @@ import tempfile
 from faster_whisper import WhisperModel
 from groq import Groq
 
-# API key Groq (lưu ở .env hoặc hardcode local)
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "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")
+# API key Groq — đọc từ biến môi trường (set trên Render/server)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 print(f"[Groq] {'Client sẵn sàng ✅' if groq_client else '❌ Không có API key'}")
 
